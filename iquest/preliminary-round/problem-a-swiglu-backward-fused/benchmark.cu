@@ -380,6 +380,30 @@ void fill_bf16_normal(std::vector<__nv_bfloat16>& buf, float stddev, uint32_t se
     for (auto& x : buf) x = __float2bfloat16_rn(dist(rng));
 }
 
+__global__ void fill_bf16_normal_kernel(__nv_bfloat16* dst, size_t n, float stddev, uint32_t seed) {
+    size_t idx = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 2;
+    if (idx >= n) return;
+    uint32_t s = (uint32_t)idx ^ (seed * 0x9E3779B9u + 0x85EBCA6Bu);
+    auto next_u32 = [&]() -> uint32_t {
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        return s * 0x2545F491u;
+    };
+    float u1 = (next_u32() + 1.0f) * (1.0f / 4294967297.0f);
+    float u2 = next_u32() * (6.28318530718f / 4294967296.0f);
+    float r = stddev * sqrtf(-2.0f * logf(u1));
+    dst[idx] = __float2bfloat16_rn(r * cosf(u2));
+    if (idx + 1 < n) dst[idx + 1] = __float2bfloat16_rn(r * sinf(u2));
+}
+
+void fill_bf16_normal_gpu(__nv_bfloat16* d_dst, size_t n, float stddev, uint32_t seed) {
+    if (n == 0) return;
+    size_t pairs = (n + 1) / 2;
+    fill_bf16_normal_kernel<<<(pairs + 255) / 256, 256>>>(d_dst, n, stddev, seed);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 // ============================================================================
 // Single Correctness Test Runner
 // ============================================================================
@@ -503,6 +527,7 @@ struct PerfCase {
 };
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);
     bool skip_perf = false;
     bool skip_cublas = false;
     for (int a = 1; a < argc; ++a) {
@@ -692,14 +717,6 @@ int main(int argc, char** argv) {
         size_t n_wd = (size_t)c.e * c.i_dim * c.h;
         size_t n_out = (size_t)c.m * c.i_dim;
 
-        std::vector<__nv_bfloat16> h_dy(n_dy), h_wd(n_wd), h_p(n_out), h_u(n_out);
-        // Scale inputs so D_e has O(1) std dev
-        float scale = 1.0f / std::sqrt((float)c.h);
-        fill_bf16_normal(h_dy, 1.0f, 2000 + ci * 4 + 0);
-        fill_bf16_normal(h_wd, scale, 2000 + ci * 4 + 1);
-        fill_bf16_normal(h_p, 1.5f, 2000 + ci * 4 + 2);
-        fill_bf16_normal(h_u, 1.0f, 2000 + ci * 4 + 3);
-
         __nv_bfloat16 *d_dy, *d_wd, *d_p, *d_u, *d_dp, *d_du, *d_dp_ref, *d_du_ref;
         int* d_cu;
         CUDA_CHECK(cudaMalloc(&d_dy, n_dy * sizeof(__nv_bfloat16)));
@@ -712,10 +729,12 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaMalloc(&d_du_ref, n_out * sizeof(__nv_bfloat16)));
         CUDA_CHECK(cudaMalloc(&d_cu, (c.e + 1) * sizeof(int)));
 
-        CUDA_CHECK(cudaMemcpy(d_dy, h_dy.data(), n_dy * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_wd, h_wd.data(), n_wd * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_p, h_p.data(), n_out * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_u, h_u.data(), n_out * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice));
+        // Scale inputs so D_e has O(1) std dev (generated on GPU for speed)
+        float scale = 1.0f / std::sqrt((float)c.h);
+        fill_bf16_normal_gpu(d_dy, n_dy, 1.0f, 2000 + ci * 4 + 0);
+        fill_bf16_normal_gpu(d_wd, n_wd, scale, 2000 + ci * 4 + 1);
+        fill_bf16_normal_gpu(d_p, n_out, 1.5f, 2000 + ci * 4 + 2);
+        fill_bf16_normal_gpu(d_u, n_out, 1.0f, 2000 + ci * 4 + 3);
         CUDA_CHECK(cudaMemcpy(d_cu, h_cu.data(), (c.e + 1) * sizeof(int), cudaMemcpyHostToDevice));
 
         // Verify against exact FP64 reference first

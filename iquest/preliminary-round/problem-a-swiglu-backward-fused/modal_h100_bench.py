@@ -86,12 +86,18 @@ def run_sweep_h100(cu_src: str, bench_src: str, cfgs: list[str]):
                 if any(k in line for k in ("grouped_gemm", "stack frame", "Used ", "C75")):
                     print(line)
         run_cmd = [exe] if idx == 0 else [exe, "--no-cublas"]
-        r2 = subprocess.run(run_cmd, capture_output=True, text=True)
+        try:
+            r2 = subprocess.run(run_cmd, capture_output=True, text=True, timeout=60)
+        except subprocess.TimeoutExpired as e:
+            print(f"RUN TIMED OUT (>60s) for {flags}!", flush=True)
+            if e.stdout:
+                print(e.stdout.decode(errors="replace")[-1000:], flush=True)
+            continue
         for line in r2.stdout.splitlines():
             if any(k in line for k in ("GPU:", "All edge", "FAIL", "Case ", "-----", "A_", "B_", "TOTAL")):
-                print(line)
+                print(line, flush=True)
         if r2.returncode != 0:
-            print("RUN FAILED:", r2.stdout[-1000:], r2.stderr)
+            print("RUN FAILED:", r2.stdout[-1000:], r2.stderr, flush=True)
 
 
 @app.local_entrypoint()

@@ -15,16 +15,24 @@ $$dP = D_e \odot U \odot (S + V(1 - S)), \quad dU = D_e \odot V$$
 
 | File | Description |
 |---|---|
-| [`solution.cu`](solution.cu) | **Current best submission (`v8`)**: Hopper `sm_90a` 3-WarpGroup Ping-Pong TMA + Pipelined `wgmma.m64n256k16` (`64×256×64`, `887.5414 pts`, `22.35 ms` on H20) |
-| [`benchmark.cu`](benchmark.cu) | Local / Colab verification (11 edge-case suites + 8 official perf cases vs exact FP64 reference & unfused cuBLAS BF16 baseline) |
+| [`solution.cu`](solution.cu) | **Current best H20 submission (`v8`)**: Hopper `sm_90a` 3-WarpGroup Ping-Pong TMA + Pipelined `wgmma.m64n256k16` (`64×256×64`, `887.5414 pts`, `22.35 ms` on H20) |
+| [`benchmark.cu`](benchmark.cu) | Local / Modal verification (11 edge-case suites + 8 official perf cases with GPU-side input gen, exact FP64 reference & unfused cuBLAS BF16 baseline) |
+| [`modal_h100_bench.py`](modal_h100_bench.py) | Ephemeral Modal H100 (`sm_90a`, CUDA 12.8.1) compiler, FP64 verifier, and multi-config sweep harness |
 | [`versions/v1_mma_64x128x64.cu`](versions/v1_mma_64x128x64.cu) | Baseline persistent `mma.sync.m16n8k16` (`64×128×64`, 3-stage `cp.async.cg`, XOR swizzle, non-transposed `ldmatrix.x4`) |
 | [`versions/v3_128x128x64_epi_uint4.cu`](versions/v3_128x128x64_epi_uint4.cu) | `128×128×64` (256T, ≤128 regs / 0 spills), Stage-2 `uint4` coalesced epilogue overlapped with next-tile `cp.async`, `rcp.approx` |
 | [`versions/v4_epi2slice_cs_64x128.cu`](versions/v4_epi2slice_cs_64x128.cu) | 2-slice zero-bank-conflict XOR `64×128` Stage-2 epilogue + 2-row `LDG.128` prefetch + tile/cache-hint sweep |
 | [`versions/v5_final_128x128x64.cu`](versions/v5_final_128x128x64.cu) | Best `mma.sync` kernel: `265.6 TFLOPS` avg (`1.45×` unfused cuBLAS) on Blackwell G4; `524.62 pts` (`37.59 ms`) on H20 |
 | [`versions/v6_wgmma_128x128x64.cu`](versions/v6_wgmma_128x128x64.cu) | First Hopper `sm_90a` WGMMA kernel (`128×128×64`, 2 blk/SM, `wgmma.m64n128k16`, `cp.async.cg`, 128B swizzle): `811.40 pts` (`24.00 ms`) |
 | [`versions/v7_hopper_tma_wgmma.cu`](versions/v7_hopper_tma_wgmma.cu) | Warp-Specialized 3-WG TMA + `wgmma_wait_group<1>()` Cooperative (`128×256` for 64k / `64×256` for 8k): `808.32 pts` (`24.83 ms`) |
-| [`versions/v8_hopper_pingpong_64x256.cu`](versions/v8_hopper_pingpong_64x256.cu) | **Current best (`solution.cu`)**: Hopper Ping-Pong 3-WG TMA + `wgmma.m64n256k16` (`64×256×64`, `t_epi ≈ 0.7%`): **`887.54 pts` (`22.35 ms`)** |
+| [`versions/v8_hopper_pingpong_64x256.cu`](versions/v8_hopper_pingpong_64x256.cu) | **Best H20 submission (`solution.cu`)**: Hopper Ping-Pong 3-WG TMA + `wgmma.m64n256k16` (`64×256×64`, `t_epi ≈ 0.7%`): **`887.54 pts` (`22.35 ms`)** |
 | [`versions/v9_hopper_transposed_pingpong.cu`](versions/v9_hopper_transposed_pingpong.cu) | Experimental transposed Ping-Pong (`D^T = W_d @ dY^T`) with dynamic `N ∈ {32, 64, 128, 256}`: `821.16 pts` (`23.44 ms`) |
+| [`versions/v10_sweep.cu`](versions/v10_sweep.cu) | Modal H100 sweep (`64×256` PP, `128×128` 5/6-stage interleaved `2× m64n128` PP, zero `BAR.SYNC`, 0 spills) |
+| [`versions/v11_cluster_sweep.cu`](versions/v11_cluster_sweep.cu) | Modal H200 sweep (`128×256` Coop, `128×128` PP `wait<1>/<2>`, `64×128` PP; per-warp `mbarrier` arrives) |
+| [`versions/v12_hopper_mcast2_128x128_pp.cu`](versions/v12_hopper_mcast2_128x128_pp.cu) | Symmetric 2-CTA Cluster TMA Multicast `128×128` Ping-Pong + streaming `cs` epilogue (`6.35 ms` on H100; `853.06 pts` / `22.97 ms` on H20) |
+| [`versions/v13_coop_sweep.cu`](versions/v13_coop_sweep.cu) | Modal H100 `128×256` Coop + 2-CTA Multicast sweep (`6.265 ms`, `872 TFLOPS` pure WGMMA on `N(0,1)` H100) |
+| [`versions/v14_hopper_64x256_hybrid.cu`](versions/v14_hopper_64x256_hybrid.cu) | `64×256` Hybrid (N-split Coop for `M≤16384` + 2-CTA Multicast Ping-Pong for `M>16384`): beat `v8` on all 4 H20 `64k` cases (`7.43 / 2.23 ms`), `866.08 pts` (`22.41 ms`) overall |
+| [`versions/v15_dual_wg_sweep.cu`](versions/v15_dual_wg_sweep.cu) | Experimental Free-Running Dual-WG (`K/2` stagger) & Adaptive `128×256`/`64×256` Coop sweep on Modal H100 |
+| [`versions/v16_hopper_128x256_coop_mcast2.cu`](versions/v16_hopper_128x256_coop_mcast2.cu) | **Best H100 kernel** (`6.064 ms`, `497.21 TFLOPS` avg, `1.39×` cuBLAS, `+45.7%` vs `v8` on H100): `128×256` Coop + 2-CTA Multicast + 4-row-prefetch `cs` epi (`784.25 pts` / `24.69 ms` on H20) |
 
 ---
 
@@ -37,6 +45,16 @@ $$dP = D_e \odot U \odot (S + V(1 - S)), \quad dU = D_e \odot V$$
 | `v7` | Hopper 3-WG TMA Cooperative (`128×256` / `64×256`) | [`cmx19qoag...`](https://competition.iquestlab.com/submissions/cmx19qoagadevv20ak5n347n3) | 8/8 Accepted | 24.83 ms | 808.3225 |
 | **`v8`** | **Hopper 3-WG TMA Ping-Pong `64×256×64` (`m64n256k16`)** | **[`cmx1afjpm...`](https://competition.iquestlab.com/submissions/cmx1afjpmbhrh9amcu91pmbtg)** | **8/8 Accepted** | **22.35 ms** | **887.5414** |
 | `v9` | Transposed Ping-Pong TMA + dynamic `N ∈ {32,64,128,256}` | [`cmx1bbpw1...`](https://competition.iquestlab.com/submissions/cmx1bbpw1d0z99amcgadciq5o) | 8/8 Accepted | 23.44 ms | 821.1627 |
+| `v12` | Hopper `128×128` Ping-Pong + 2-CTA Cluster Multicast + `cs` epi | [`cmx1h813x...`](https://competition.iquestlab.com/submissions/cmx1h813xkcf3q672awmiboad) | 8/8 Accepted | 22.97 ms | 853.0625 |
+| `v14` | Hopper `64×256` Hybrid (`8k` N-split Coop / `64k` PP+mcast2) | [`cmx1hywo8...`](https://competition.iquestlab.com/submissions/cmx1hywo8l5uzrebcepmbc38l) | 8/8 Accepted | 22.41 ms | 866.0805 |
+| `v16` | Hopper `128×256` Coop + 2-CTA Multicast (`6.064 ms` on H100) | [`cmx1ikcwf...`](https://competition.iquestlab.com/submissions/cmx1ikcwflycfv20ainucjljg) | 8/8 Accepted | 24.69 ms | 784.2523 |
+
+### Key H100 vs H20 Divergence Finding (`v10`–`v16`)
+- On **Modal H100 80GB (`sm_90a`, 989 TFLOPS, 3.35 TB/s)**, `v16` (`128×256` Cooperative + 2-CTA Cluster TMA Multicast + 4-row-prefetch `cs` epilogue) achieved **`6.064 ms` (`497.21 TFLOPS` avg, `1.39×` unfused cuBLAS, `+45.7%` faster than `v8`'s `8.838 ms`)**, with pure `N(0,1)` WGMMA reaching **`872.0 TFLOPS`** (vs `558.7 TFLOPS` for single-WG Ping-Pong).
+- On **NVIDIA H20 (`sm_90a`, 78 SMs, 148–158 TFLOPS, 4.0 TB/s)**, Tensor Core throughput per SM is **4× lower** than H100 while HBM3 bandwidth is higher:
+  1. Single-WG Ping-Pong (`v8`, `v14`) **already saturates** H20's per-SM Tensor Core ceiling (~`140.9 TFLOPS` on `64k`), so dual-WG Cooperative (`v16`) gains no extra Tensor Core throughput on H20 while paying the un-overlapped Cooperative epilogue stall (`B_64k`: `7.43 → 8.01 ms`, `A_64k`: `2.23 → 2.58 ms`).
+  2. `BM=128` (`v12`, `v16`) incurs ~`25%` M-padding waste on `near_uniform-avg256` (`256 ± 10%`), whereas `BM=64` (`v8`, `v14`) halves it to `12.5%` (matching the official baseline's exact `1.125×` `64k/8k` ratio).
+  3. On all four `64k` cases on H20, `v14`'s upgraded `64×256` Ping-Pong + 2-CTA Multicast slightly beat `v8` (`A_unif_64k: 2.23 ms`, `A_skew_64k: 2.28 ms`, `B_unif_64k: 7.43 ms`, `B_skew_64k: 7.43 ms`), while `v8` remains the best overall H20 submission (`887.5414 pts`, `22.35 ms`).
 
 ### Per-Case H20 Breakdown (`v5` → `v6` → `v7` → `v8` vs Official Baseline)
 

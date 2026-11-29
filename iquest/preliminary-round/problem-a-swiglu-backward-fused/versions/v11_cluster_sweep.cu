@@ -127,7 +127,8 @@ __device__ __forceinline__ void mbarrier_arrive_cluster(uint64_t* mbar, uint32_t
     uint32_t remote_addr;
     asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n"
                  : "=r"(remote_addr) : "r"(local_addr), "r"(target_rank));
-    asm volatile("mbarrier.arrive.shared::cluster.b64 _, [%0];\n" :: "r"(remote_addr) : "memory");
+    asm volatile("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%0];\n"
+                 :: "r"(remote_addr) : "memory");
 }
 
 __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* mbar, int phase) {
@@ -382,7 +383,10 @@ __device__ __forceinline__ void run_epi_64x128(
 constexpr int MAX_SMEM_E = 1024;
 
 // ============================================================================
-// Kernel 1: Non-cluster (128x256 Coop or 128x128 Ping-Pong with wait<1> / wait<2>)
+// Kernel 1: Non-cluster Hopper SM90a
+//   MODE = 0: 128x256 Cooperative (4 warps/WG -> count=8 on empty_mbar, ZERO BAR.SYNC!)
+//   MODE = 1: 128x128 Ping-Pong (4 warps/WG -> count=4 on empty_mbar & mma_turn_mbar, ZERO BAR.SYNC!)
+//   MODE = 2: 64x128  Ping-Pong (1x m64n128k16, count=4 on empty_mbar & mma_turn_mbar, ZERO BAR.SYNC!)
 // ============================================================================
 template <int MODE, int BM, int BN, int STAGES, int GROUP_M, int WAIT_DEPTH>
 __global__ void __launch_bounds__(384, 1)
@@ -404,7 +408,7 @@ grouped_gemm_v11_single(
     constexpr uint32_t STAGE_TX_BYTES = static_cast<uint32_t>(STAGE_ELEMS * sizeof(__nv_bfloat16));
     constexpr uint64_t STAGE_DESC_STRIDE = static_cast<uint64_t>((STAGE_ELEMS * 2) >> 4);
     constexpr int EPI_FLOATS_PER_WG = 32 * 128;
-    constexpr bool IS_PINGPONG = (MODE == 1);
+    constexpr bool IS_PINGPONG = (MODE == 1 || MODE == 2);
 
     extern __shared__ uint8_t smem_raw[];
     __nv_bfloat16* smem_stages = reinterpret_cast<__nv_bfloat16*>(smem_raw);
@@ -418,6 +422,7 @@ grouped_gemm_v11_single(
     const int tid = threadIdx.x;
     const int wg_id = tid >> 7;
     const int local_tid = tid & 127;
+    const bool is_warp_leader = ((local_tid & 31) == 0);
     const int num_n_tiles = i_dim / BN;
     const int num_k = h >> 6;
 
@@ -430,11 +435,12 @@ grouped_gemm_v11_single(
         #pragma unroll
         for (int st = 0; st < STAGES; ++st) {
             mbarrier_init(&full_mbar[st], 1);
-            mbarrier_init(&empty_mbar[st], IS_PINGPONG ? 1 : 2);
+            // 1 arrival per warp (4 warps/WG): count=4 for Ping-Pong, count=8 for 2-WG Cooperative!
+            mbarrier_init(&empty_mbar[st], IS_PINGPONG ? 4 : 8);
         }
         if constexpr (IS_PINGPONG) {
-            mbarrier_init(&mma_turn_mbar[0], 1);
-            mbarrier_init(&mma_turn_mbar[1], 1);
+            mbarrier_init(&mma_turn_mbar[0], 4);
+            mbarrier_init(&mma_turn_mbar[1], 4);
         }
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
 
@@ -530,21 +536,14 @@ grouped_gemm_v11_single(
                 mbarrier_wait_parity(&mma_turn_mbar[cwg], turn_ph);
                 turn_ph ^= 1;
 
-                int rel_st = st; // stage index to release after WAIT_DEPTH steps
-                for (int kt = 0; kt < num_k; ++kt) {
-                    mbarrier_wait_parity(&full_mbar[st], ph);
+                // kt = 0 (hoisted -> zero C7519/C7520 warnings!)
+                mbarrier_wait_parity(&full_mbar[st], ph);
+                {
                     uint64_t off = static_cast<uint64_t>(st) * STAGE_DESC_STRIDE;
-                    uint64_t dA0 = desc_A0 + off;
-                    uint64_t dA1 = desc_A1 + off;
-                    uint64_t dB = desc_B0 + off;
+                    uint64_t dA0 = desc_A0 + off, dA1 = desc_A1 + off, dB = desc_B0 + off;
                     wgmma_fence();
-                    if (kt == 0) {
-                        wgmma_m64n128k16_bf16<0>(acc0, dA0 + 0, dB + 0);
-                        wgmma_m64n128k16_bf16<0>(acc1, dA1 + 0, dB + 0);
-                    } else {
-                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 0, dB + 0);
-                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 0, dB + 0);
-                    }
+                    wgmma_m64n128k16_bf16<0>(acc0, dA0 + 0, dB + 0);
+                    wgmma_m64n128k16_bf16<0>(acc1, dA1 + 0, dB + 0);
                     wgmma_m64n128k16_bf16<1>(acc0, dA0 + 2, dB + 2);
                     wgmma_m64n128k16_bf16<1>(acc1, dA1 + 2, dB + 2);
                     wgmma_m64n128k16_bf16<1>(acc0, dA0 + 4, dB + 4);
@@ -552,22 +551,80 @@ grouped_gemm_v11_single(
                     wgmma_m64n128k16_bf16<1>(acc0, dA0 + 6, dB + 6);
                     wgmma_m64n128k16_bf16<1>(acc1, dA1 + 6, dB + 6);
                     wgmma_commit_group();
-
-                    if (kt >= WAIT_DEPTH) {
-                        wgmma_wait_group<WAIT_DEPTH>();
-                        if (local_tid == 0) mbarrier_arrive(&empty_mbar[rel_st]);
-                        if (++rel_st == STAGES) rel_st = 0;
-                    }
-                    if (++st == STAGES) { st = 0; ph ^= 1; }
                 }
+                int rel_st = st;
+                if (++st == STAGES) { st = 0; ph ^= 1; }
 
-                if (local_tid == 0) mbarrier_arrive(&mma_turn_mbar[other_cwg]);
-                wgmma_wait_group<0>();
-                int rem = (num_k < WAIT_DEPTH) ? num_k : WAIT_DEPTH;
-                if (local_tid == 0) {
-                    for (int r = 0; r < rem; ++r) {
-                        mbarrier_arrive(&empty_mbar[rel_st]);
+                if constexpr (WAIT_DEPTH == 1) {
+                    for (int kt = 1; kt < num_k; ++kt) {
+                        mbarrier_wait_parity(&full_mbar[st], ph);
+                        uint64_t off = static_cast<uint64_t>(st) * STAGE_DESC_STRIDE;
+                        uint64_t dA0 = desc_A0 + off, dA1 = desc_A1 + off, dB = desc_B0 + off;
+                        wgmma_fence();
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 0, dB + 0);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 0, dB + 0);
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 2, dB + 2);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 2, dB + 2);
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 4, dB + 4);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 4, dB + 4);
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 6, dB + 6);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 6, dB + 6);
+                        wgmma_commit_group();
+
+                        wgmma_wait_group<1>();
+                        if (is_warp_leader) mbarrier_arrive(&empty_mbar[rel_st]);
+                        rel_st = st;
+                        if (++st == STAGES) { st = 0; ph ^= 1; }
+                    }
+                    if (is_warp_leader) mbarrier_arrive(&mma_turn_mbar[other_cwg]);
+                    wgmma_wait_group<0>();
+                    if (is_warp_leader) mbarrier_arrive(&empty_mbar[rel_st]);
+                } else {
+                    // WAIT_DEPTH == 2: hoist kt = 1
+                    if (num_k >= 2) {
+                        mbarrier_wait_parity(&full_mbar[st], ph);
+                        uint64_t off = static_cast<uint64_t>(st) * STAGE_DESC_STRIDE;
+                        uint64_t dA0 = desc_A0 + off, dA1 = desc_A1 + off, dB = desc_B0 + off;
+                        wgmma_fence();
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 0, dB + 0);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 0, dB + 0);
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 2, dB + 2);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 2, dB + 2);
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 4, dB + 4);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 4, dB + 4);
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 6, dB + 6);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 6, dB + 6);
+                        wgmma_commit_group();
+                        if (++st == STAGES) { st = 0; ph ^= 1; }
+                    }
+                    for (int kt = 2; kt < num_k; ++kt) {
+                        mbarrier_wait_parity(&full_mbar[st], ph);
+                        uint64_t off = static_cast<uint64_t>(st) * STAGE_DESC_STRIDE;
+                        uint64_t dA0 = desc_A0 + off, dA1 = desc_A1 + off, dB = desc_B0 + off;
+                        wgmma_fence();
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 0, dB + 0);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 0, dB + 0);
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 2, dB + 2);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 2, dB + 2);
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 4, dB + 4);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 4, dB + 4);
+                        wgmma_m64n128k16_bf16<1>(acc0, dA0 + 6, dB + 6);
+                        wgmma_m64n128k16_bf16<1>(acc1, dA1 + 6, dB + 6);
+                        wgmma_commit_group();
+
+                        wgmma_wait_group<2>();
+                        if (is_warp_leader) mbarrier_arrive(&empty_mbar[rel_st]);
                         if (++rel_st == STAGES) rel_st = 0;
+                        if (++st == STAGES) { st = 0; ph ^= 1; }
+                    }
+                    if (is_warp_leader) mbarrier_arrive(&mma_turn_mbar[other_cwg]);
+                    wgmma_wait_group<0>();
+                    if (is_warp_leader) {
+                        mbarrier_arrive(&empty_mbar[rel_st]);
+                        if (num_k >= 2) {
+                            if (++rel_st == STAGES) rel_st = 0;
+                            mbarrier_arrive(&empty_mbar[rel_st]);
+                        }
                     }
                 }
 
@@ -575,8 +632,65 @@ grouped_gemm_v11_single(
                 run_epi_64x128(acc1, sEpi, p, u, dp, du, strideI, 64, 0, bm, bn, hi, local_tid, wg_id);
                 iter += 2;
             }
+        } else if constexpr (MODE == 2) {
+            // 64x128 Ping-Pong (1x wgmma.m64n128k16)
+            const uint64_t desc_A0 = make_wgmma_desc_sw128(smem_stages);
+            const uint64_t desc_B0 = make_wgmma_desc_sw128(smem_stages + A_ELEMS);
+            const int stride_tiles = gridDim.x << 1;
+
+            int cur_ex = 0, iter = cwg, turn_ph = cwg ^ 1;
+            for (int tile_id = (blockIdx.x << 1) + cwg; tile_id < total_tiles; tile_id += stride_tiles) {
+                int ex, bm, bn, hi;
+                decode_tile_coords(tile_id, cur_ex, ex, bm, bn, hi);
+
+                float acc[64];
+                int g_base = iter * num_k;
+                int st = g_base % STAGES;
+                int ph = (g_base / STAGES) & 1;
+
+                mbarrier_wait_parity(&mma_turn_mbar[cwg], turn_ph);
+                turn_ph ^= 1;
+
+                mbarrier_wait_parity(&full_mbar[st], ph);
+                {
+                    uint64_t off = static_cast<uint64_t>(st) * STAGE_DESC_STRIDE;
+                    uint64_t dA = desc_A0 + off, dB = desc_B0 + off;
+                    wgmma_fence();
+                    wgmma_m64n128k16_bf16<0>(acc, dA + 0, dB + 0);
+                    wgmma_m64n128k16_bf16<1>(acc, dA + 2, dB + 2);
+                    wgmma_m64n128k16_bf16<1>(acc, dA + 4, dB + 4);
+                    wgmma_m64n128k16_bf16<1>(acc, dA + 6, dB + 6);
+                    wgmma_commit_group();
+                }
+                int prev_st = st;
+                if (++st == STAGES) { st = 0; ph ^= 1; }
+
+                for (int kt = 1; kt < num_k; ++kt) {
+                    mbarrier_wait_parity(&full_mbar[st], ph);
+                    uint64_t off = static_cast<uint64_t>(st) * STAGE_DESC_STRIDE;
+                    uint64_t dA = desc_A0 + off, dB = desc_B0 + off;
+                    wgmma_fence();
+                    wgmma_m64n128k16_bf16<1>(acc, dA + 0, dB + 0);
+                    wgmma_m64n128k16_bf16<1>(acc, dA + 2, dB + 2);
+                    wgmma_m64n128k16_bf16<1>(acc, dA + 4, dB + 4);
+                    wgmma_m64n128k16_bf16<1>(acc, dA + 6, dB + 6);
+                    wgmma_commit_group();
+
+                    wgmma_wait_group<1>();
+                    if (is_warp_leader) mbarrier_arrive(&empty_mbar[prev_st]);
+                    prev_st = st;
+                    if (++st == STAGES) { st = 0; ph ^= 1; }
+                }
+
+                if (is_warp_leader) mbarrier_arrive(&mma_turn_mbar[other_cwg]);
+                wgmma_wait_group<0>();
+                if (is_warp_leader) mbarrier_arrive(&empty_mbar[prev_st]);
+
+                run_epi_64x128(acc, sEpi, p, u, dp, du, strideI, 0, 0, bm, bn, hi, local_tid, wg_id);
+                iter += 2;
+            }
         } else {
-            // MODE == 0: 128x256 Cooperative (2-thread empty_mbar arrive, sleeping wait!)
+            // MODE == 0: 128x256 Cooperative (8 warp-leader arrivals on empty_mbar, ZERO BAR.SYNC!)
             const uint64_t desc_A0 = make_wgmma_desc_sw128(smem_stages + cwg * (64 * BK));
             const uint64_t desc_B0 = make_wgmma_desc_sw128(smem_stages + A_ELEMS);
 
@@ -612,12 +726,12 @@ grouped_gemm_v11_single(
                     wgmma_commit_group();
 
                     wgmma_wait_group<1>();
-                    if (local_tid == 0) mbarrier_arrive(&empty_mbar[prev_st]);
+                    if (is_warp_leader) mbarrier_arrive(&empty_mbar[prev_st]);
                     prev_st = st;
                     if (++st == STAGES) { st = 0; ph ^= 1; }
                 }
                 wgmma_wait_group<0>();
-                if (local_tid == 0) mbarrier_arrive(&empty_mbar[prev_st]);
+                if (is_warp_leader) mbarrier_arrive(&empty_mbar[prev_st]);
 
                 run_epi_64x128(&acc[0],  sEpi, p, u, dp, du, strideI, cwg * 64, 0,   bm, bn, hi, local_tid, wg_id);
                 run_epi_64x128(&acc[64], sEpi, p, u, dp, du, strideI, cwg * 64, 128, bm, bn, hi, local_tid, wg_id);
@@ -632,14 +746,7 @@ grouped_gemm_v11_single(
 
 // ============================================================================
 // Kernel 2: 2-CTA Cluster TMA Multicast 128x128 Ping-Pong (__cluster_dims__(2,1,1))
-//
-// Cluster layout: 2 CTAs (rank 0, rank 1) process adjacent M-tile pairs:
-//   Cluster c owns wave tiles:
-//     sub=0: rank 0 -> tile (4*c + 0), rank 1 -> tile (4*c + 1)
-//     sub=1: rank 0 -> tile (4*c + 2), rank 1 -> tile (4*c + 3)
-//   Since GROUP_M=8 puts 8 consecutive M-tiles of the SAME (ex, bn) together,
-//   rank 0 and rank 1 share the EXACT SAME wd[ex, bn:bn+128] >90% of the time!
-//   When same_b: rank 0 multicasts wd (16 KB) to BOTH CTAs in 1 TMA instruction!
+//   4 warp-leaders per WG: rank 0 empty_mbar count = 8, rank 1 empty_mbar count = 4!
 // ============================================================================
 template <int STAGES, int GROUP_M>
 __global__ void __cluster_dims__(2, 1, 1) __launch_bounds__(384, 1)
@@ -666,7 +773,7 @@ grouped_gemm_v11_128x128_pp_mcast2(
     __nv_bfloat16* smem_stages = reinterpret_cast<__nv_bfloat16*>(smem_raw);
     float* sEpi_base = reinterpret_cast<float*>(smem_stages + STAGES * STAGE_ELEMS);
     uint64_t* full_mbar = reinterpret_cast<uint64_t*>(sEpi_base + 2 * EPI_FLOATS_PER_WG);
-    uint64_t* empty_mbar = full_mbar + STAGES;       // rank 0: count=2 (cluster!), rank 1: count=1 (local)
+    uint64_t* empty_mbar = full_mbar + STAGES;
     uint64_t* mma_turn_mbar = empty_mbar + STAGES;
     int* s_cu = reinterpret_cast<int*>(mma_turn_mbar + 2);
     int* s_tile_prefix = s_cu + (e + 1);
@@ -674,7 +781,8 @@ grouped_gemm_v11_128x128_pp_mcast2(
     const int tid = threadIdx.x;
     const int wg_id = tid >> 7;
     const int local_tid = tid & 127;
-    const uint32_t rank = get_cluster_rank(); // 0 or 1
+    const bool is_warp_leader = ((local_tid & 31) == 0);
+    const uint32_t rank = get_cluster_rank();
     const int cluster_id = blockIdx.x >> 1;
     const int num_clusters = gridDim.x >> 1;
     const int num_n_tiles = i_dim >> 7;
@@ -689,12 +797,10 @@ grouped_gemm_v11_128x128_pp_mcast2(
         #pragma unroll
         for (int st = 0; st < STAGES; ++st) {
             mbarrier_init(&full_mbar[st], 1);
-            // Rank 0's empty_mbar waits for BOTH rank 0 & rank 1 consumers before multicasting B!
-            // Rank 1's empty_mbar waits for rank 1's own consumer before loading A!
-            mbarrier_init(&empty_mbar[st], (rank == 0) ? 2 : 1);
+            mbarrier_init(&empty_mbar[st], (rank == 0) ? 8 : 4);
         }
-        mbarrier_init(&mma_turn_mbar[0], 1);
-        mbarrier_init(&mma_turn_mbar[1], 1);
+        mbarrier_init(&mma_turn_mbar[0], 4);
+        mbarrier_init(&mma_turn_mbar[1], 4);
         asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
 
         int acc_tiles = 0;
@@ -707,7 +813,7 @@ grouped_gemm_v11_128x128_pp_mcast2(
         }
     }
     __syncthreads();
-    cluster_sync(); // ensure both CTAs have initialized mbarriers before any cluster arrive/multicast!
+    cluster_sync();
 
     const int total_tiles = s_tile_prefix[e];
     if (total_tiles == 0) return;
@@ -728,9 +834,6 @@ grouped_gemm_v11_128x128_pp_mcast2(
         bn_out = (in_grp / grp_sz_m) << 7;
     };
 
-    // Cluster processes 4 tiles per wave:
-    //  iter 0 (WG1): rank 0 -> base+0, rank 1 -> base+1
-    //  iter 1 (WG2): rank 0 -> base+2, rank 1 -> base+3
     const int stride_tiles = num_clusters << 2;
 
     if (wg_id == 0) {
@@ -762,34 +865,21 @@ grouped_gemm_v11_128x128_pp_mcast2(
                     int my_bn = (rank == 0) ? bn0 : bn1;
 
                     for (int kt = 0; kt < num_k; ++kt) {
-                        if (rank == 0) {
-                            // If !has_t1, rank 1 won't arrive on rank 0's empty_mbar!
-                            // Wait: rank 1 only skips if t1 >= total_tiles (only possible on the VERY last tile,
-                            // where rank 0 still needs its own consumer arrival; to keep phase exact, if !has_t1
-                            // rank 0 arrives once on itself as dummy for rank 1!)
-                            if (!has_t1) {
-                                mbarrier_arrive(&empty_mbar[prod_st]);
-                            }
-                            mbarrier_wait_parity(&empty_mbar[prod_st], prod_ph);
-                            mbarrier_arrive_expect_tx(&full_mbar[prod_st], STAGE_TX_BYTES);
+                        mbarrier_wait_parity(&empty_mbar[prod_st], prod_ph);
+                        mbarrier_arrive_expect_tx(&full_mbar[prod_st], STAGE_TX_BYTES);
 
-                            __nv_bfloat16* sA = smem_stages + prod_st * STAGE_ELEMS;
-                            __nv_bfloat16* sB = sA + A_ELEMS;
-                            int k_off = kt << 6;
-                            tma_load_2d(sA, &tmap_dy, k_off, my_bm, &full_mbar[prod_st]);
+                        __nv_bfloat16* sA = smem_stages + prod_st * STAGE_ELEMS;
+                        __nv_bfloat16* sB = sA + A_ELEMS;
+                        int k_off = kt << 6;
+                        tma_load_2d(sA, &tmap_dy, k_off, my_bm, &full_mbar[prod_st]);
+
+                        if (rank == 0) {
                             if (same_b) {
                                 tma_load_3d_multicast(sB, &tmap_wd, k_off, my_bn, my_ex, &full_mbar[prod_st], 0x3);
                             } else {
                                 tma_load_3d(sB, &tmap_wd, k_off, my_bn, my_ex, &full_mbar[prod_st]);
                             }
                         } else {
-                            mbarrier_wait_parity(&empty_mbar[prod_st], prod_ph);
-                            mbarrier_arrive_expect_tx(&full_mbar[prod_st], STAGE_TX_BYTES);
-
-                            __nv_bfloat16* sA = smem_stages + prod_st * STAGE_ELEMS;
-                            __nv_bfloat16* sB = sA + A_ELEMS;
-                            int k_off = kt << 6;
-                            tma_load_2d(sA, &tmap_dy, k_off, my_bm, &full_mbar[prod_st]);
                             if (!same_b) {
                                 tma_load_3d(sB, &tmap_wd, k_off, my_bn, my_ex, &full_mbar[prod_st]);
                             }
@@ -826,11 +916,14 @@ grouped_gemm_v11_128x128_pp_mcast2(
             mbarrier_wait_parity(&mma_turn_mbar[cwg], turn_ph);
             turn_ph ^= 1;
 
+            const bool no_partner = (rank == 0) && (tile_id + 1 >= total_tiles);
             auto release_stage = [&](int rel) {
-                if (local_tid == 0) {
+                if (is_warp_leader) {
                     mbarrier_arrive(&empty_mbar[rel]);
                     if (rank == 1) {
                         mbarrier_arrive_cluster(&empty_mbar[rel], 0);
+                    } else if (no_partner) {
+                        mbarrier_arrive(&empty_mbar[rel]);
                     }
                 }
             };
@@ -874,7 +967,7 @@ grouped_gemm_v11_128x128_pp_mcast2(
                 if (++st == STAGES) { st = 0; ph ^= 1; }
             }
 
-            if (local_tid == 0) mbarrier_arrive(&mma_turn_mbar[other_cwg]);
+            if (is_warp_leader) mbarrier_arrive(&mma_turn_mbar[other_cwg]);
             wgmma_wait_group<0>();
             release_stage(prev_st);
 
@@ -883,7 +976,6 @@ grouped_gemm_v11_128x128_pp_mcast2(
             iter += 2;
         }
     }
-    // Keep both CTAs alive until cluster completes so remote mbarrier/multicast targets stay valid
     cluster_sync();
 #else
     (void)tmap_dy; (void)tmap_wd; (void)p; (void)u; (void)cu_seqlens;
@@ -1000,7 +1092,7 @@ bool try_launch_single(
 
     int max_m_tiles = (m + BM - 1) / BM + e;
     int max_tiles = max_m_tiles * (i_dim / BN);
-    int max_ctas = (MODE == 1) ? ((max_tiles + 1) >> 1) : max_tiles;
+    int max_ctas = (MODE == 1 || MODE == 2) ? ((max_tiles + 1) >> 1) : max_tiles;
     int grid_x = dev_info.sms;
     if (grid_x > max_ctas) grid_x = max_ctas;
     if (grid_x < 1) grid_x = 1;
@@ -1084,20 +1176,23 @@ extern "C" void solution(
         (h & 63) == 0 && e <= MAX_SMEM_E && aligned_ptrs) {
         bool ok = false;
 #if V11_CFG == 0
-        // 128x256 Cooperative clean (2-thread arrive, sleeping wait)
+        // 128x256 Cooperative (4 warps/WG -> count=8, ZERO BAR.SYNC!)
         if ((i & 255) == 0) ok = try_launch_single<0, 128, 256, 4, 8, 1>(dy, wd, p, u, cu_seqlens, dp, du, m, h, i, e, dev_info);
 #elif V11_CFG == 1
-        // 128x128 Ping-Pong, STAGES=5, GROUP_M=8, wait<2>
-        if ((i & 127) == 0) ok = try_launch_single<1, 128, 128, 5, 8, 2>(dy, wd, p, u, cu_seqlens, dp, du, m, h, i, e, dev_info);
+        // 128x128 Ping-Pong, STAGES=5, GROUP_M=8, WAIT_DEPTH=1 (reference)
+        if ((i & 127) == 0) ok = try_launch_single<1, 128, 128, 5, 8, 1>(dy, wd, p, u, cu_seqlens, dp, du, m, h, i, e, dev_info);
 #elif V11_CFG == 2
-        // 128x128 Ping-Pong, STAGES=5, GROUP_M=16, wait<1>
-        if ((i & 127) == 0) ok = try_launch_single<1, 128, 128, 5, 16, 1>(dy, wd, p, u, cu_seqlens, dp, du, m, h, i, e, dev_info);
+        // 128x128 Ping-Pong, STAGES=5, GROUP_M=8, WAIT_DEPTH=2 (hoisted kt=0,1)
+        if ((i & 127) == 0) ok = try_launch_single<1, 128, 128, 5, 8, 2>(dy, wd, p, u, cu_seqlens, dp, du, m, h, i, e, dev_info);
 #elif V11_CFG == 3
+        // 128x128 Ping-Pong, STAGES=5, GROUP_M=16, WAIT_DEPTH=1
+        if ((i & 127) == 0) ok = try_launch_single<1, 128, 128, 5, 16, 1>(dy, wd, p, u, cu_seqlens, dp, du, m, h, i, e, dev_info);
+#elif V11_CFG == 4
         // 128x128 Ping-Pong + 2-CTA Cluster TMA Multicast! STAGES=5, GROUP_M=8
         if ((i & 127) == 0) ok = try_launch_mcast2<5, 8>(dy, wd, p, u, cu_seqlens, dp, du, m, h, i, e, dev_info);
-#elif V11_CFG == 4
-        // 128x128 Ping-Pong + 2-CTA Cluster TMA Multicast! STAGES=5, GROUP_M=16
-        if ((i & 127) == 0) ok = try_launch_mcast2<5, 16>(dy, wd, p, u, cu_seqlens, dp, du, m, h, i, e, dev_info);
+#elif V11_CFG == 5
+        // 64x128 Ping-Pong, STAGES=7, GROUP_M=8 (small-M specialist!)
+        if ((i & 127) == 0) ok = try_launch_single<2, 64, 128, 7, 8, 1>(dy, wd, p, u, cu_seqlens, dp, du, m, h, i, e, dev_info);
 #endif
         if (ok) return;
     }
