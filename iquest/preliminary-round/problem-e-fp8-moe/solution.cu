@@ -106,6 +106,10 @@ __device__ __forceinline__ void mbarrier_init(uint64_t* bar, int count) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" :: "r"(addr), "r"(count) : "memory");
 }
 
+__device__ __forceinline__ void fence_mbarrier_init() {
+    asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+}
+
 __device__ __forceinline__ void mbarrier_arrive(uint64_t* bar) {
     uint32_t addr = cvta_smem(bar);
     asm volatile(
@@ -1108,6 +1112,7 @@ fc1_fwd_fused_kernel(
             mbarrier_init(&full_bar[s], 1);
             mbarrier_init(&empty_bar[s], 256);
         }
+        fence_mbarrier_init();
     }
     __syncthreads();
 
@@ -1310,6 +1315,7 @@ fc2_fwd_fused_kernel(
             mbarrier_init(&full_bar[s], 1);
             mbarrier_init(&empty_bar[s], 256);
         }
+        fence_mbarrier_init();
     }
     __syncthreads();
 
@@ -1458,6 +1464,7 @@ fc2_dgrad_dsitu_fused_kernel(
             mbarrier_init(&full_bar[s], 1);
             mbarrier_init(&empty_bar[s], 256);
         }
+        fence_mbarrier_init();
     }
     __syncthreads();
 
@@ -1651,6 +1658,7 @@ fc1_dgrad_kernel(
             mbarrier_init(&full_bar[s], 1);
             mbarrier_init(&empty_bar[s], 256);
         }
+        fence_mbarrier_init();
     }
     __syncthreads();
 
@@ -1800,6 +1808,7 @@ wgrad_fused_kernel(
             mbarrier_init(&q_ready_bar[q], 1);
             mbarrier_init(&q_free_bar[q], 256);
         }
+        fence_mbarrier_init();
     }
     __syncthreads();
 
@@ -2145,6 +2154,7 @@ extern "C" void solution(
     init_device_attrs();
 
     const int two_f = f << 1;
+    const size_t r_tma = (r < 128) ? 128 : (size_t)r;
     const size_t max_m_tiles = (size_t)((r + 127) >> 7) + (size_t)e;
     const size_t max_m_pad = max_m_tiles << 7;
 
@@ -2157,19 +2167,19 @@ extern "C" void solution(
 
     size_t off_meta          = alloc(sizeof(MoeMeta));
     size_t off_pre           = alloc((size_t)r * two_f * sizeof(__nv_bfloat16));
-    size_t off_x_row_fp8     = alloc((size_t)r * h);
+    size_t off_x_row_fp8     = alloc(r_tma * h);
     size_t off_x_row_scale   = alloc((size_t)(h >> 7) * max_m_pad * sizeof(float));
     size_t off_x_col_fp8     = alloc(max_m_tiles * (size_t)h * 128);
     size_t off_x_col_scale   = alloc(max_m_tiles * (size_t)h * sizeof(float));
-    size_t off_dz_row_fp8    = alloc((size_t)r * h);
+    size_t off_dz_row_fp8    = alloc(r_tma * h);
     size_t off_dz_row_scale  = alloc((size_t)(h >> 7) * max_m_pad * sizeof(float));
     size_t off_dz_col_fp8    = alloc(max_m_tiles * (size_t)h * 128);
     size_t off_dz_col_scale  = alloc(max_m_tiles * (size_t)h * sizeof(float));
-    size_t off_a_row_fp8     = alloc((size_t)r * f);
+    size_t off_a_row_fp8     = alloc(r_tma * f);
     size_t off_a_row_scale   = alloc((size_t)(f >> 7) * max_m_pad * sizeof(float));
     size_t off_a_col_fp8     = alloc(max_m_tiles * (size_t)f * 128);
     size_t off_a_col_scale   = alloc(max_m_tiles * (size_t)f * sizeof(float));
-    size_t off_dpre_row_fp8  = alloc((size_t)r * two_f);
+    size_t off_dpre_row_fp8  = alloc(r_tma * two_f);
     size_t off_dpre_row_sc   = alloc((size_t)(two_f >> 7) * max_m_pad * sizeof(float));
     size_t off_dpre_col_fp8  = alloc(max_m_tiles * (size_t)two_f * 128);
     size_t off_dpre_col_sc   = alloc(max_m_tiles * (size_t)two_f * sizeof(float));
@@ -2211,10 +2221,10 @@ extern "C" void solution(
     // Encode TMA descriptors (depend ONLY on workspace address & public shapes r, h, f, e!)
     if (g_cc_major == 9 && (g_tmaps.ws != ws || g_tmaps.r != r || g_tmaps.h != h || g_tmaps.f != f || g_tmaps.e != e)) {
         g_tmaps.ws = ws; g_tmaps.r = r; g_tmaps.h = h; g_tmaps.f = f; g_tmaps.e = e;
-        encode_tmap_2d_fp8(&g_tmaps.x_row,    x_row_fp8,  (uint64_t)r, (uint64_t)h);
-        encode_tmap_2d_fp8(&g_tmaps.a_row,    a_row_fp8,  (uint64_t)r, (uint64_t)f);
-        encode_tmap_2d_fp8(&g_tmaps.dz_row,   dz_row_fp8, (uint64_t)r, (uint64_t)h);
-        encode_tmap_2d_fp8(&g_tmaps.dpre_row, dpre_r_fp8, (uint64_t)r, (uint64_t)two_f);
+        encode_tmap_2d_fp8(&g_tmaps.x_row,    x_row_fp8,  (uint64_t)r_tma, (uint64_t)h);
+        encode_tmap_2d_fp8(&g_tmaps.a_row,    a_row_fp8,  (uint64_t)r_tma, (uint64_t)f);
+        encode_tmap_2d_fp8(&g_tmaps.dz_row,   dz_row_fp8, (uint64_t)r_tma, (uint64_t)h);
+        encode_tmap_2d_fp8(&g_tmaps.dpre_row, dpre_r_fp8, (uint64_t)r_tma, (uint64_t)two_f);
         encode_tmap_2d_fp8(&g_tmaps.w1,       w1_fp8,     (uint64_t)e * two_f, (uint64_t)h);
         encode_tmap_2d_fp8(&g_tmaps.w1_t,     w1_t_fp8,   (uint64_t)e * h,     (uint64_t)two_f);
         encode_tmap_2d_fp8(&g_tmaps.w2,       w2_fp8,     (uint64_t)e * h,     (uint64_t)f);
@@ -2231,60 +2241,46 @@ extern "C" void solution(
     dim3 grid_w1(h >> 7, two_f >> 7, e);
     dim3 grid_w2(f >> 7, h >> 7, e);
 
-    // 2-Stream Asynchronous DAG Schedule (zero host syncs, full tail-wave overlap!):
-    // Stream 0: meta -> zero_dprobs -> quant_x -> quant_w1 -> fc1_fwd -> (wait prep1) -> fc2_dgrad -> fc1_dgrad -> dw1 -> (wait s1)
-    // Stream 1: (wait meta) -> quant_w2 -> quant_dy_dz -> (rec prep1) -> (wait fc1) -> fc2_fwd -> dw2 -> (rec s1)
-    build_metadata_kernel<<<1, 1, 0, 0>>>(tokens_per_expert, meta, e);
-    cudaEventRecord(g_ev_meta, 0);
+    // Single-stream execution (stream 0) for strict compatibility with caller stream semantics
+    build_metadata_kernel<<<1, 1>>>(tokens_per_expert, meta, e);
+    zero_dprobs_and_tail_kernel<<<(r + 255) / 256, 256>>>(meta, y, dx, dprobs, r, h);
 
-    zero_dprobs_and_tail_kernel<<<(r + 255) / 256, 256, 0, 0>>>(meta, y, dx, dprobs, r, h);
-    quant_act_dual_kernel<false><<<grid_act, 256, 0, 0>>>(
+    quant_act_dual_kernel<false><<<grid_act, 256>>>(
         x, nullptr, meta, x_row_fp8, x_row_scale, x_col_fp8, x_col_scale, h, e, (int)max_m_pad);
-    quant_weight_dual_kernel<<<grid_w1, 256, 0, 0>>>(w1, w1_fp8, w1_t_fp8, w1_scale, two_f, h);
-
-    // Stream 1 preps w2 + dy/dz in parallel with Stream 0!
-    cudaStreamWaitEvent(g_stream1, g_ev_meta, 0);
-    quant_weight_dual_kernel<<<grid_w2, 256, 0, g_stream1>>>(w2, w2_fp8, w2_t_fp8, w2_scale, h, f);
-    quant_act_dual_kernel<true><<<grid_act, 256, 0, g_stream1>>>(
+    quant_act_dual_kernel<true><<<grid_act, 256>>>(
         dy, probs, meta, dz_row_fp8, dz_row_scale, dz_col_fp8, dz_col_scale, h, e, (int)max_m_pad);
-    cudaEventRecord(g_ev_prep1, g_stream1);
+    quant_weight_dual_kernel<<<grid_w1, 256>>>(w1, w1_fp8, w1_t_fp8, w1_scale, two_f, h);
+    quant_weight_dual_kernel<<<grid_w2, 256>>>(w2, w2_fp8, w2_t_fp8, w2_scale, h, f);
 
-    // GEMM 1 (Stream 0): FC1 Forward + SiTU-GLU + Dual quant `a`
-    fc1_fwd_fused_kernel<<<persist_grid, threads, g_smem_fc1, 0>>>(
+    fc1_fwd_fused_kernel<<<persist_grid, threads, g_smem_fc1>>>(
         g_tmaps.x_row, g_tmaps.w1,
         x_row_fp8, x_row_scale, w1_fp8, w1_scale, meta,
         pre_bf16, a_row_fp8, a_row_scale, a_col_fp8, a_col_scale,
         h, f, e, (int)max_m_pad);
-    cudaEventRecord(g_ev_fc1, 0);
 
-    // Stream 1 runs GEMM 2 (FC2 fwd -> y, dprobs) + GEMM 5 (dw2) once FC1 finishes!
-    cudaStreamWaitEvent(g_stream1, g_ev_fc1, 0);
-    fc2_fwd_fused_kernel<<<persist_grid, threads, g_smem_act, g_stream1>>>(
+    fc2_fwd_fused_kernel<<<persist_grid, threads, g_smem_act>>>(
         g_tmaps.a_row, g_tmaps.w2,
         a_row_fp8, a_row_scale, w2_fp8, w2_scale, probs, dy, meta,
         y, dprobs, h, f, e, (int)max_m_pad);
-    wgrad_fused_kernel<<<persist_grid, threads, g_smem_wgrad, g_stream1>>>(
-        g_tmaps.dz_col, g_tmaps.a_col,
-        dz_col_fp8, dz_col_scale, a_col_fp8, a_col_scale,
-        dw2_prev, dw2, meta, 0, h, f, e);
-    cudaEventRecord(g_ev_s1_done, g_stream1);
 
-    // Stream 0 runs GEMM 3 (FC2 dgrad + dsitu) -> GEMM 4 (FC1 dgrad -> dx) -> GEMM 6 (dw1)!
-    cudaStreamWaitEvent(0, g_ev_prep1, 0);
-    fc2_dgrad_dsitu_fused_kernel<<<persist_grid, threads, g_smem_fc2_dgrad, 0>>>(
+    fc2_dgrad_dsitu_fused_kernel<<<persist_grid, threads, g_smem_fc2_dgrad>>>(
         g_tmaps.dz_row, g_tmaps.w2_t,
         dz_row_fp8, dz_row_scale, w2_t_fp8, w2_scale, pre_bf16, meta,
         dpre_r_fp8, dpre_r_scale, dpre_c_fp8, dpre_c_scale,
         h, f, e, (int)max_m_pad);
-    fc1_dgrad_kernel<<<persist_grid, threads, g_smem_act, 0>>>(
+
+    fc1_dgrad_kernel<<<persist_grid, threads, g_smem_act>>>(
         g_tmaps.dpre_row, g_tmaps.w1_t,
         dpre_r_fp8, dpre_r_scale, w1_t_fp8, w1_scale, meta,
         dx, h, f, e, (int)max_m_pad);
-    wgrad_fused_kernel<<<persist_grid, threads, g_smem_wgrad, 0>>>(
+
+    wgrad_fused_kernel<<<persist_grid, threads, g_smem_wgrad>>>(
+        g_tmaps.dz_col, g_tmaps.a_col,
+        dz_col_fp8, dz_col_scale, a_col_fp8, a_col_scale,
+        dw2_prev, dw2, meta, 0, h, f, e);
+
+    wgrad_fused_kernel<<<persist_grid, threads, g_smem_wgrad>>>(
         g_tmaps.dpre_col, g_tmaps.x_col,
         dpre_c_fp8, dpre_c_scale, x_col_fp8, x_col_scale,
         dw1_prev, dw1, meta, 1, two_f, h, e);
-
-    // Ensure all Stream 1 work finishes before Stream 0's caller CUDA Event records completion!
-    cudaStreamWaitEvent(0, g_ev_s1_done, 0);
 }
