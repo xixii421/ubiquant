@@ -21,6 +21,19 @@ Standard operating procedure for reliably inserting code into the Monaco editor,
 - **Reuse the same browser subagent** via `send_message` for follow-up runs/submits on the same problem page so the logged-in tab stays open.
 - **Always `Run` before `Submit`**: `Run` compiles and verifies the sample test case in ~3–8 seconds without consuming one of the contest's `100` Submit attempts. Only click `Submit` after `Run` passes (or if the user explicitly asks to submit directly).
 
+## Viewport Setup (Built-in Side-Panel Browser)
+
+The Antigravity App built-in browser (`webview_browser`) opens inside a narrow side panel (typically `~1024×768` or narrower), where responsive layout rules on `competition.iquestlab.com` can crowd or hide the right-hand Monaco editor and action bar.
+
+Always enlarge the Playwright viewport explicitly **before** inspecting the problem or interacting with Monaco:
+
+```js
+await page.setViewportSize({ width: 1440, height: 900 });
+```
+
+- Verified on `competition.iquestlab.com`: at `1440×900`, both the left problem description pane and the right `.monaco-editor` (`width ≈ 807px, height ≈ 746px`) plus the top `Run` / `Submit` buttons render cleanly side-by-side. (If a problem page has wider tables or split consoles, `1600×900` also works.)
+- Users watching manually in the Antigravity App side panel can also press `Cmd+Shift+M` (macOS) / `Ctrl+Shift+M` (Windows/Linux) to maximize the side panel, while `page.setViewportSize(...)` programmatically controls the subagent's rendered viewport.
+
 ## Reliable Code Insertion into Monaco Editor
 
 The built-in `webview_browser` sandbox does **not** expose `page.evaluate`, `window`, or `document`, and Monaco's hidden `<textarea>` reacts badly to naive Playwright inputs:
@@ -33,7 +46,7 @@ The built-in `webview_browser` sandbox does **not** expose `page.evaluate`, `win
 Use **`page.keyboard.insertText()`** after clearing the editor and stripping leading whitespace per line (prevents leading spaces from compounding on top of Monaco's auto-indent, avoiding bloated lines or exceeding the 524,288-char limit while preserving exact C++ semantics):
 
 ```js
-await page.setViewportSize({ width: 1280, height: 800 });
+await page.setViewportSize({ width: 1440, height: 900 });
 
 // 1. Reset starter template cleanly (optional if editor already has clean state)
 // Click the Reset code icon button and confirm "Reset code" in the dialog.
@@ -57,9 +70,8 @@ await page.waitForTimeout(300);
 
 ### Verification Before Clicking `Run`
 
-Before submitting, inspect `.monaco-editor .view-lines` bounding box / style:
-- Height should be approximately `20px × expectedLineCount` (confirms no line doubling).
-- Width should stay compact (e.g., `< 1500px`, confirms no cascading auto-indent).
+Before submitting, verify insertion integrity:
+- Check the Monaco line-number gutter / last visible line (e.g., confirm the final line number matches `expectedLineCount` and ends with the expected closing `}` with no duplicated lines or cascading indent). Note: `.monaco-editor .view-lines` `boundingBox()` may return `null` when virtualized or scrolled; checking `.monaco-editor` bounding box + last line number in `.line-numbers` is more reliable.
 - Confirm the language dropdown (`CUDA C++`, `Triton`, or `CuTe DSL`) and target GPU (`NVIDIA H20`) match the code.
 
 ### Note for Python / Triton / CuTe DSL

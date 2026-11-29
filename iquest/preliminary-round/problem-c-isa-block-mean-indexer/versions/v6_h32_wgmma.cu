@@ -1162,11 +1162,49 @@ __global__ void prepare_block_keys_h32_i8_kernel(
 }
 
 // ============================================================================
-// Kernel 4A: 296-TOPS H32-INT8(g=32) Pipelined Hopper WGMMA Scoring (0 spills!)
-// 2 Warpgroups/CTA (256 threads), __launch_bounds__(256, 1) -> 255 regs/thread -> 0 spills!
-// Overlaps next group's wgmma_m64n64k32_s8 with current group's FP32 dequant via wgmma_wait<1>()!
+// Helper: In-place 3-stage butterfly reduce-scatter across 8 heads (g_id = 0..7) for 8 ni columns (BN=64)
+// Overwrites v[0..15] -> v[0..7] in-place to save 24 registers! Cuts SHFLs from 96 -> 28 (3.43x).
 // ============================================================================
-__global__ __launch_bounds__(256, 1)
+__device__ __forceinline__ void reduce_scatter_8heads_bn64(
+    float v[32], int g_id, float& o0, float& o1, float& o2, float& o3
+) {
+    int hi2 = (g_id >> 2) & 1;
+    int hi1 = (g_id >> 1) & 1;
+    int hi0 = g_id & 1;
+
+    #pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        int ka = k * 4, kb = (k + 4) * 4;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float keep = hi2 ? v[kb + j] : v[ka + j];
+            float send = hi2 ? v[ka + j] : v[kb + j];
+            v[ka + j] = keep + __shfl_xor_sync(0xffffffff, send, 16);
+        }
+    }
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        int ka = k * 4, kb = (k + 2) * 4;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float keep = hi1 ? v[kb + j] : v[ka + j];
+            float send = hi1 ? v[ka + j] : v[kb + j];
+            v[ka + j] = keep + __shfl_xor_sync(0xffffffff, send, 8);
+        }
+    }
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float keep = hi0 ? v[4 + j] : v[j];
+        float send = hi0 ? v[j] : v[4 + j];
+        v[j] = keep + __shfl_xor_sync(0xffffffff, send, 4);
+    }
+    o0 = v[0]; o1 = v[1]; o2 = v[2]; o3 = v[3];
+}
+
+// ============================================================================
+// Kernel 4A: 296-TOPS H32-INT8(g=32) Hopper WGMMA Scoring (2 CTAs/SM, 0 spills, 56 SHFLs!)
+// ============================================================================
+__global__ __launch_bounds__(256, 2)
 void scoring_prefill_h32_int8_kernel(
     const int8_t* __restrict__ q_i8,
     const float4* __restrict__ q_scale,
@@ -1200,7 +1238,8 @@ void scoring_prefill_h32_int8_kernel(
     extern __shared__ uint8_t dyn_smem[];
     auto sQ  = reinterpret_cast<int8_t (*)[CONST_D]>(dyn_smem);
     auto sK  = reinterpret_cast<int8_t (*)[BN][CONST_D]>(dyn_smem + BM * CONST_D);
-    auto sKs = reinterpret_cast<float4 (*)[BN]>(dyn_smem + (BM + 2 * BN) * CONST_D);
+    // SoA layout: sKs[stage][group 0..3][BN] prevents nvcc from vectorizing all 4 groups & spilling!
+    auto sKs = reinterpret_cast<float (*)[4][BN]>(dyn_smem + (BM + 2 * BN) * CONST_D);
 
     const int8_t* q_b = q_i8 + (size_t)b * M_q_per_b * CONST_HD;
     int q_valid_rows = (q_end - q0) * CONST_H;
@@ -1231,8 +1270,11 @@ void scoring_prefill_h32_int8_kernel(
         }
         if (tid < BN) {
             int gn = n_off + tid;
-            if (gn < n_end) cp_async_ca_16(&sKs[stage][tid], ks_b + gn);
-            else sKs[stage][tid] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 fk = (gn < n_end) ? ks_b[gn] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            sKs[stage][0][tid] = fk.x;
+            sKs[stage][1][tid] = fk.y;
+            sKs[stage][2][tid] = fk.z;
+            sKs[stage][3][tid] = fk.w;
         }
         cp_async_commit();
     };
@@ -1254,12 +1296,6 @@ void scoring_prefill_h32_int8_kernel(
     float4 sq1 = (q_row1 < q_valid_rows) ? qs_b[q0 * CONST_H + q_row1] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
 
     uint64_t desc_q = make_wgmma_desc_128b(&sQ[wg_id * 64][0]);
-    uint64_t desc_k[2][2];
-    #pragma unroll
-    for (int st = 0; st < 2; ++st) {
-        desc_k[st][0] = make_wgmma_desc_128b(&sK[st][0][0]);
-        desc_k[st][1] = make_wgmma_desc_128b(&sK[st][64][0]);
-    }
 
     int q_idx0 = q0 + wg_id * 8 + w_in_wg * 2;
     int q_idx1 = q_idx0 + 1;
@@ -1273,105 +1309,91 @@ void scoring_prefill_h32_int8_kernel(
             load_k_stage(nxt_st, n_begin + (step + 1) * BN);
         }
 
-        #pragma unroll
         for (int nh = 0; nh < 2; ++nh) {
             int n_off_loc = nh * 64;
-            uint64_t dk = desc_k[cur_st][nh];
+            uint64_t dk = make_wgmma_desc_128b(&sK[cur_st][n_off_loc][0]);
 
-            int32_t acc0[32], acc1[32];
+            int32_t acc[32];
             float dot[32];
 
+            // Group 0
             #pragma unroll
-            for (int ii = 0; ii < 32; ++ii) { acc0[ii] = 0; acc1[ii] = 0; }
-
-            // Pipeline group 0 & group 1 (0 spills!)
-            wgmma_fence_regs_s32<32>(acc0);
+            for (int ii = 0; ii < 32; ++ii) acc[ii] = 0;
+            wgmma_fence_regs_s32<32>(acc);
             wgmma_fence();
-            wgmma_m64n64k32_s8<0>(acc0, desc_q + 0, dk + 0);
+            wgmma_m64n64k32_s8<1>(acc, desc_q + 0, dk + 0);
             wgmma_commit();
-
-            wgmma_fence_regs_s32<32>(acc1);
-            wgmma_fence();
-            wgmma_m64n64k32_s8<0>(acc1, desc_q + 2, dk + 2);
-            wgmma_commit();
-
-            // Wait group 0 while group 1 runs
-            wgmma_wait<1>();
-            wgmma_fence_regs_s32<32>(acc0);
-            #pragma unroll
-            for (int ni = 0; ni < 8; ++ni) {
-                int c_loc = n_off_loc + ni * 8 + t_id * 2;
-                float sk0 = sKs[cur_st][c_loc].x;
-                float sk1 = sKs[cur_st][c_loc + 1].x;
-                dot[ni * 4 + 0] = __int2float_rn(acc0[ni * 4 + 0]) * (sq0.x * sk0);
-                dot[ni * 4 + 1] = __int2float_rn(acc0[ni * 4 + 1]) * (sq0.x * sk1);
-                dot[ni * 4 + 2] = __int2float_rn(acc0[ni * 4 + 2]) * (sq1.x * sk0);
-                dot[ni * 4 + 3] = __int2float_rn(acc0[ni * 4 + 3]) * (sq1.x * sk1);
-            }
-
-            // Launch group 2 into acc0 while waiting group 1
-            #pragma unroll
-            for (int ii = 0; ii < 32; ++ii) acc0[ii] = 0;
-            wgmma_fence_regs_s32<32>(acc0);
-            wgmma_fence();
-            wgmma_m64n64k32_s8<0>(acc0, desc_q + 4, dk + 4);
-            wgmma_commit();
-
-            wgmma_wait<1>();
-            wgmma_fence_regs_s32<32>(acc1);
-            #pragma unroll
-            for (int ni = 0; ni < 8; ++ni) {
-                int c_loc = n_off_loc + ni * 8 + t_id * 2;
-                float sk0 = sKs[cur_st][c_loc].y;
-                float sk1 = sKs[cur_st][c_loc + 1].y;
-                dot[ni * 4 + 0] += __int2float_rn(acc1[ni * 4 + 0]) * (sq0.y * sk0);
-                dot[ni * 4 + 1] += __int2float_rn(acc1[ni * 4 + 1]) * (sq0.y * sk1);
-                dot[ni * 4 + 2] += __int2float_rn(acc1[ni * 4 + 2]) * (sq1.y * sk0);
-                dot[ni * 4 + 3] += __int2float_rn(acc1[ni * 4 + 3]) * (sq1.y * sk1);
-            }
-
-            // Launch group 3 into acc1 while waiting group 2
-            #pragma unroll
-            for (int ii = 0; ii < 32; ++ii) acc1[ii] = 0;
-            wgmma_fence_regs_s32<32>(acc1);
-            wgmma_fence();
-            wgmma_m64n64k32_s8<0>(acc1, desc_q + 6, dk + 6);
-            wgmma_commit();
-
-            wgmma_wait<1>();
-            wgmma_fence_regs_s32<32>(acc0);
-            #pragma unroll
-            for (int ni = 0; ni < 8; ++ni) {
-                int c_loc = n_off_loc + ni * 8 + t_id * 2;
-                float sk0 = sKs[cur_st][c_loc].z;
-                float sk1 = sKs[cur_st][c_loc + 1].z;
-                dot[ni * 4 + 0] += __int2float_rn(acc0[ni * 4 + 0]) * (sq0.z * sk0);
-                dot[ni * 4 + 1] += __int2float_rn(acc0[ni * 4 + 1]) * (sq0.z * sk1);
-                dot[ni * 4 + 2] += __int2float_rn(acc0[ni * 4 + 2]) * (sq1.z * sk0);
-                dot[ni * 4 + 3] += __int2float_rn(acc0[ni * 4 + 3]) * (sq1.z * sk1);
-            }
-
-            // Wait group 3 -> finish + ReLU + 8-head warp sum
             wgmma_wait<0>();
-            wgmma_fence_regs_s32<32>(acc1);
-            float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
+            wgmma_fence_regs_s32<32>(acc);
             #pragma unroll
             for (int ni = 0; ni < 8; ++ni) {
                 int c_loc = n_off_loc + ni * 8 + t_id * 2;
-                float sk0 = sKs[cur_st][c_loc].w;
-                float sk1 = sKs[cur_st][c_loc + 1].w;
-                float v0 = fmaxf(0.0f, dot[ni * 4 + 0] + __int2float_rn(acc1[ni * 4 + 0]) * (sq0.w * sk0));
-                float v1 = fmaxf(0.0f, dot[ni * 4 + 1] + __int2float_rn(acc1[ni * 4 + 1]) * (sq0.w * sk1));
-                float v2 = fmaxf(0.0f, dot[ni * 4 + 2] + __int2float_rn(acc1[ni * 4 + 2]) * (sq1.w * sk0));
-                float v3 = fmaxf(0.0f, dot[ni * 4 + 3] + __int2float_rn(acc1[ni * 4 + 3]) * (sq1.w * sk1));
-                v0 += __shfl_xor_sync(0xffffffff, v0, 4); v1 += __shfl_xor_sync(0xffffffff, v1, 4);
-                v2 += __shfl_xor_sync(0xffffffff, v2, 4); v3 += __shfl_xor_sync(0xffffffff, v3, 4);
-                v0 += __shfl_xor_sync(0xffffffff, v0, 8); v1 += __shfl_xor_sync(0xffffffff, v1, 8);
-                v2 += __shfl_xor_sync(0xffffffff, v2, 8); v3 += __shfl_xor_sync(0xffffffff, v3, 8);
-                v0 += __shfl_xor_sync(0xffffffff, v0, 16); v1 += __shfl_xor_sync(0xffffffff, v1, 16);
-                v2 += __shfl_xor_sync(0xffffffff, v2, 16); v3 += __shfl_xor_sync(0xffffffff, v3, 16);
-                if (g_id == ni) { s00 = v0; s01 = v1; s10 = v2; s11 = v3; }
+                float2 sk = *reinterpret_cast<const float2*>(&sKs[cur_st][0][c_loc]);
+                dot[ni * 4 + 0] = __int2float_rn(acc[ni * 4 + 0]) * (sq0.x * sk.x);
+                dot[ni * 4 + 1] = __int2float_rn(acc[ni * 4 + 1]) * (sq0.x * sk.y);
+                dot[ni * 4 + 2] = __int2float_rn(acc[ni * 4 + 2]) * (sq1.x * sk.x);
+                dot[ni * 4 + 3] = __int2float_rn(acc[ni * 4 + 3]) * (sq1.x * sk.y);
             }
+
+            // Group 1
+            #pragma unroll
+            for (int ii = 0; ii < 32; ++ii) acc[ii] = 0;
+            wgmma_fence_regs_s32<32>(acc);
+            wgmma_fence();
+            wgmma_m64n64k32_s8<1>(acc, desc_q + 2, dk + 2);
+            wgmma_commit();
+            wgmma_wait<0>();
+            wgmma_fence_regs_s32<32>(acc);
+            #pragma unroll
+            for (int ni = 0; ni < 8; ++ni) {
+                int c_loc = n_off_loc + ni * 8 + t_id * 2;
+                float2 sk = *reinterpret_cast<const float2*>(&sKs[cur_st][1][c_loc]);
+                dot[ni * 4 + 0] += __int2float_rn(acc[ni * 4 + 0]) * (sq0.y * sk.x);
+                dot[ni * 4 + 1] += __int2float_rn(acc[ni * 4 + 1]) * (sq0.y * sk.y);
+                dot[ni * 4 + 2] += __int2float_rn(acc[ni * 4 + 2]) * (sq1.y * sk.x);
+                dot[ni * 4 + 3] += __int2float_rn(acc[ni * 4 + 3]) * (sq1.y * sk.y);
+            }
+
+            // Group 2
+            #pragma unroll
+            for (int ii = 0; ii < 32; ++ii) acc[ii] = 0;
+            wgmma_fence_regs_s32<32>(acc);
+            wgmma_fence();
+            wgmma_m64n64k32_s8<1>(acc, desc_q + 4, dk + 4);
+            wgmma_commit();
+            wgmma_wait<0>();
+            wgmma_fence_regs_s32<32>(acc);
+            #pragma unroll
+            for (int ni = 0; ni < 8; ++ni) {
+                int c_loc = n_off_loc + ni * 8 + t_id * 2;
+                float2 sk = *reinterpret_cast<const float2*>(&sKs[cur_st][2][c_loc]);
+                dot[ni * 4 + 0] += __int2float_rn(acc[ni * 4 + 0]) * (sq0.z * sk.x);
+                dot[ni * 4 + 1] += __int2float_rn(acc[ni * 4 + 1]) * (sq0.z * sk.y);
+                dot[ni * 4 + 2] += __int2float_rn(acc[ni * 4 + 2]) * (sq1.z * sk.x);
+                dot[ni * 4 + 3] += __int2float_rn(acc[ni * 4 + 3]) * (sq1.z * sk.y);
+            }
+
+            // Group 3 -> ReLU + 28-SHFL butterfly reduce-scatter!
+            #pragma unroll
+            for (int ii = 0; ii < 32; ++ii) acc[ii] = 0;
+            wgmma_fence_regs_s32<32>(acc);
+            wgmma_fence();
+            wgmma_m64n64k32_s8<1>(acc, desc_q + 6, dk + 6);
+            wgmma_commit();
+            wgmma_wait<0>();
+            wgmma_fence_regs_s32<32>(acc);
+            #pragma unroll
+            for (int ni = 0; ni < 8; ++ni) {
+                int c_loc = n_off_loc + ni * 8 + t_id * 2;
+                float2 sk = *reinterpret_cast<const float2*>(&sKs[cur_st][3][c_loc]);
+                dot[ni * 4 + 0] = fmaxf(0.0f, dot[ni * 4 + 0] + __int2float_rn(acc[ni * 4 + 0]) * (sq0.w * sk.x));
+                dot[ni * 4 + 1] = fmaxf(0.0f, dot[ni * 4 + 1] + __int2float_rn(acc[ni * 4 + 1]) * (sq0.w * sk.y));
+                dot[ni * 4 + 2] = fmaxf(0.0f, dot[ni * 4 + 2] + __int2float_rn(acc[ni * 4 + 2]) * (sq1.w * sk.x));
+                dot[ni * 4 + 3] = fmaxf(0.0f, dot[ni * 4 + 3] + __int2float_rn(acc[ni * 4 + 3]) * (sq1.w * sk.y));
+            }
+
+            float s00, s01, s10, s11;
+            reduce_scatter_8heads_bn64(dot, g_id, s00, s01, s10, s11);
 
             int col = n_begin + step * BN + n_off_loc + g_id * 8 + t_id * 2;
             if (q_idx0 < q_end && col + 1 < n_end) {
@@ -1461,10 +1483,8 @@ void scoring_prefill_h32_int8_kernel(
                 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
                     int c_loc = n_warp_off + ni * 8 + t_id * 2;
-                    float4 fk0 = sKs[cur_st][c_loc];
-                    float4 fk1 = sKs[cur_st][c_loc + 1];
-                    float sk0 = (kk == 0) ? fk0.x : ((kk == 1) ? fk0.y : ((kk == 2) ? fk0.z : fk0.w));
-                    float sk1 = (kk == 0) ? fk1.x : ((kk == 1) ? fk1.y : ((kk == 2) ? fk1.z : fk1.w));
+                    float sk0 = sKs[cur_st][kk][c_loc];
+                    float sk1 = sKs[cur_st][kk][c_loc + 1];
                     #pragma unroll
                     for (int mi = 0; mi < 2; ++mi) {
                         float sq0 = (kk == 0) ? sq_a[mi].x : ((kk == 1) ? sq_a[mi].y : ((kk == 2) ? sq_a[mi].z : sq_a[mi].w));
@@ -1738,24 +1758,12 @@ void fused_decode_key_score_turbo_kernel(
         wgmma_wait<0>();
         wgmma_fence_regs_f32<32>(d);
 
-        float s00 = 0.0f, s01 = 0.0f, s10 = 0.0f, s11 = 0.0f;
         #pragma unroll
-        for (int ni = 0; ni < 8; ++ni) {
-            float v0 = fmaxf(0.0f, d[ni * 4 + 0]);
-            float v1 = fmaxf(0.0f, d[ni * 4 + 1]);
-            float v2 = fmaxf(0.0f, d[ni * 4 + 2]);
-            float v3 = fmaxf(0.0f, d[ni * 4 + 3]);
-            v0 += __shfl_xor_sync(0xffffffff, v0, 4); v1 += __shfl_xor_sync(0xffffffff, v1, 4);
-            v2 += __shfl_xor_sync(0xffffffff, v2, 4); v3 += __shfl_xor_sync(0xffffffff, v3, 4);
-            v0 += __shfl_xor_sync(0xffffffff, v0, 8); v1 += __shfl_xor_sync(0xffffffff, v1, 8);
-            v2 += __shfl_xor_sync(0xffffffff, v2, 8); v3 += __shfl_xor_sync(0xffffffff, v3, 8);
-            v0 += __shfl_xor_sync(0xffffffff, v0, 16); v1 += __shfl_xor_sync(0xffffffff, v1, 16);
-            v2 += __shfl_xor_sync(0xffffffff, v2, 16); v3 += __shfl_xor_sync(0xffffffff, v3, 16);
-            if (g_id == ni) {
-                s00 = v0 * CONST_INV_SQRT_D; s01 = v1 * CONST_INV_SQRT_D;
-                s10 = v2 * CONST_INV_SQRT_D; s11 = v3 * CONST_INV_SQRT_D;
-            }
-        }
+        for (int i = 0; i < 32; ++i) d[i] = fmaxf(0.0f, d[i]);
+        float s00, s01, s10, s11;
+        reduce_scatter_8heads_bn64(d, g_id, s00, s01, s10, s11);
+        s00 *= CONST_INV_SQRT_D; s01 *= CONST_INV_SQRT_D;
+        s10 *= CONST_INV_SQRT_D; s11 *= CONST_INV_SQRT_D;
 
         int col = n0 + g_id * 8 + t_id * 2;
         int q_idx0 = warp_id * 2;
@@ -1888,17 +1896,55 @@ __device__ __forceinline__ int block_excl_scan_int(int val, int& block_total, in
     return s_warp_totals[warp_id] + (inc - val);
 }
 
-__device__ __forceinline__ void find_radix_bucket_256(
+__device__ __forceinline__ void find_radix_bucket_1024(
     const uint32_t* s_hist, int target, int* s_warp_sums, int& out_bucket, int& out_gt
 ) {
     int tid = threadIdx.x;
-    int bin = 255 - tid;
-    int cnt = s_hist[bin];
+    int base_rev = tid * 4;
+    int t_sum = s_hist[1023 - base_rev] + s_hist[1022 - base_rev] +
+                s_hist[1021 - base_rev] + s_hist[1020 - base_rev];
     int total = 0;
-    int my_start = block_excl_scan_int(cnt, total, s_warp_sums);
-    if (my_start < target && target <= my_start + cnt) {
-        s_warp_sums[9] = bin;
-        s_warp_sums[10] = my_start;
+    int my_start = block_excl_scan_int(t_sum, total, s_warp_sums);
+    if (my_start < target && target <= my_start + t_sum) {
+        int running = my_start;
+        #pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            int bin = 1023 - (base_rev + k);
+            int cnt = s_hist[bin];
+            if (running + cnt >= target) {
+                s_warp_sums[9] = bin;
+                s_warp_sums[10] = running;
+                break;
+            }
+            running += cnt;
+        }
+    }
+    __syncthreads();
+    out_bucket = s_warp_sums[9];
+    out_gt = s_warp_sums[10];
+}
+
+__device__ __forceinline__ void find_radix_bucket_64(
+    const uint32_t* s_hist, int target, int* s_warp_sums, int& out_bucket, int& out_gt
+) {
+    int tid = threadIdx.x;
+    if (tid < 32) {
+        int b_hi = 63 - tid * 2;
+        int b_lo = b_hi - 1;
+        int c_hi = s_hist[b_hi];
+        int c_lo = s_hist[b_lo];
+        int sum2 = c_hi + c_lo;
+        int inc = sum2;
+        #pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            int up = __shfl_up_sync(0xffffffff, inc, d);
+            if (tid >= d) inc += up;
+        }
+        int start = inc - sum2;
+        if (start < target && target <= inc) {
+            if (start + c_hi >= target) { s_warp_sums[9] = b_hi; s_warp_sums[10] = start; }
+            else { s_warp_sums[9] = b_lo; s_warp_sums[10] = start + c_hi; }
+        }
     }
     __syncthreads();
     out_bucket = s_warp_sums[9];
@@ -1927,14 +1973,14 @@ void radix_topk_u16_turbo_kernel(
     int tid = threadIdx.x;
 
     // 24 KB union + 2 KB sel = 26 KB SMEM -> 6+ CTAs/SM!
-    // N <= 8192: 8-way privatized 256-bin hist (8 KB, tid & 7 -> 4 threads/warp/bank) + s_keys (16 KB)
-    // N >  8192: 16-way privatized 256-bin hist (16 KB, tid & 15 -> 2 threads/warp/bank!)
+    // N <= 8192: 2-way privatized 1024-bin hist (8 KB, tid & 1) + s_keys (16 KB)
+    // N >  8192: 4-way privatized 1024-bin hist (16 KB, tid & 3)
     __shared__ union {
         struct {
             uint16_t keys[8192];       // 16 KB
-            uint32_t hist8[8][256];    // 8 KB
+            uint32_t hist2[2][1024];   // 8 KB
         } small_n;
-        uint32_t hist16[16][256];      // 16 KB
+        uint32_t hist4[4][1024];       // 16 KB
     } smem;
     __shared__ int s_sel[CONST_COMP];
     __shared__ int s_warp[12];
@@ -1947,69 +1993,75 @@ void radix_topk_u16_turbo_kernel(
     uint32_t* h_merged;
     if (use_smem) {
         #pragma unroll
-        for (int w = 0; w < 8; ++w) smem.small_n.hist8[w][tid] = 0;
+        for (int k = tid; k < 1024; k += 256) {
+            smem.small_n.hist2[0][k] = 0;
+            smem.small_n.hist2[1][k] = 0;
+        }
         __syncthreads();
 
-        uint32_t* my_h = smem.small_n.hist8[tid & 7];
+        uint32_t* my_h = smem.small_n.hist2[tid & 1];
         uint4* smem8 = reinterpret_cast<uint4*>(smem.small_n.keys);
         for (int v = tid; v < n_vec8; v += 256) {
             uint4 pack = src8[v];
             smem8[v] = pack;
             const uint16_t* k8 = reinterpret_cast<const uint16_t*>(&pack);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) atomicAdd(&my_h[k8[j] >> 8], 1u);
+            for (int j = 0; j < 8; ++j) atomicAdd(&my_h[k8[j] >> 6], 1u);
         }
         if (tail_start + tid < N) {
             uint16_t kv = row_scores[tail_start + tid];
             smem.small_n.keys[tail_start + tid] = kv;
-            atomicAdd(&my_h[kv >> 8], 1u);
+            atomicAdd(&my_h[kv >> 6], 1u);
         }
         __syncthreads();
 
-        uint32_t sum = smem.small_n.hist8[0][tid];
         #pragma unroll
-        for (int w = 1; w < 8; ++w) sum += smem.small_n.hist8[w][tid];
-        smem.small_n.hist8[0][tid] = sum;
+        for (int k = tid; k < 1024; k += 256) {
+            smem.small_n.hist2[0][k] += smem.small_n.hist2[1][k];
+        }
         __syncthreads();
-        h_merged = smem.small_n.hist8[0];
+        h_merged = smem.small_n.hist2[0];
     } else {
         #pragma unroll
-        for (int w = 0; w < 16; ++w) smem.hist16[w][tid] = 0;
+        for (int k = tid; k < 1024; k += 256) {
+            smem.hist4[0][k] = 0; smem.hist4[1][k] = 0;
+            smem.hist4[2][k] = 0; smem.hist4[3][k] = 0;
+        }
         __syncthreads();
 
-        uint32_t* my_h = smem.hist16[tid & 15];
+        uint32_t* my_h = smem.hist4[tid & 3];
         for (int v = tid; v < n_vec8; v += 256) {
             uint4 pack = src8[v];
             const uint16_t* k8 = reinterpret_cast<const uint16_t*>(&pack);
             #pragma unroll
-            for (int j = 0; j < 8; ++j) atomicAdd(&my_h[k8[j] >> 8], 1u);
+            for (int j = 0; j < 8; ++j) atomicAdd(&my_h[k8[j] >> 6], 1u);
         }
         if (tail_start + tid < N) {
             uint16_t kv = row_scores[tail_start + tid];
-            atomicAdd(&my_h[kv >> 8], 1u);
+            atomicAdd(&my_h[kv >> 6], 1u);
         }
         __syncthreads();
 
-        uint32_t sum = smem.hist16[0][tid];
         #pragma unroll
-        for (int w = 1; w < 16; ++w) sum += smem.hist16[w][tid];
-        smem.hist16[0][tid] = sum;
+        for (int k = tid; k < 1024; k += 256) {
+            smem.hist4[0][k] += smem.hist4[1][k] + smem.hist4[2][k] + smem.hist4[3][k];
+        }
         __syncthreads();
-        h_merged = smem.hist16[0];
+        h_merged = smem.hist4[0];
     }
 
     int b1, gt1;
-    find_radix_bucket_256(h_merged, CONST_COMP, s_warp, b1, gt1);
+    find_radix_bucket_1024(h_merged, CONST_COMP, s_warp, b1, gt1);
     int rem = CONST_COMP - gt1;
-    uint32_t threshold = (uint32_t)b1 << 8;
+    uint32_t threshold = (uint32_t)b1 << 6;
     bool exact_cut_gt = false;
 
     if ((int)h_merged[b1] == rem) {
         exact_cut_gt = true;
     } else {
-        // Pass 2: bottom 8 bits (256 bins)
+        // Pass 2: bottom 6 bits (64 bins)
         __syncthreads();
-        h_merged[tid] = 0;
+        if (tid < 64) h_merged[tid] = 0;
         __syncthreads();
 
         const uint4* p2_src = use_smem ? reinterpret_cast<const uint4*>(smem.small_n.keys) : src8;
@@ -2019,17 +2071,17 @@ void radix_topk_u16_turbo_kernel(
             #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 uint32_t kv = k8[j];
-                if ((kv >> 8) == (uint32_t)b1) atomicAdd(&h_merged[kv & 255u], 1u);
+                if ((kv >> 6) == (uint32_t)b1) atomicAdd(&h_merged[kv & 63u], 1u);
             }
         }
         if (tail_start + tid < N) {
             uint32_t kv = use_smem ? smem.small_n.keys[tail_start + tid] : row_scores[tail_start + tid];
-            if ((kv >> 8) == (uint32_t)b1) atomicAdd(&h_merged[kv & 255u], 1u);
+            if ((kv >> 6) == (uint32_t)b1) atomicAdd(&h_merged[kv & 63u], 1u);
         }
         __syncthreads();
 
         int b2, gt2;
-        find_radix_bucket_256(h_merged, rem, s_warp, b2, gt2);
+        find_radix_bucket_64(h_merged, rem, s_warp, b2, gt2);
         rem -= gt2;
         threshold |= (uint32_t)b2;
         if ((int)h_merged[b2] == rem) exact_cut_gt = true;
